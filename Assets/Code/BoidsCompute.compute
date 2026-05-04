@@ -1,0 +1,336 @@
+#pragma kernel ClearGrid
+#pragma kernel PopulateGrid
+#pragma kernel CSMain
+
+struct BoidData
+{
+    float3 position;
+    float3 velocity;
+    int species;
+};
+
+struct ObstacleData
+{
+    float3 position;
+    float3 size;
+    int type;
+};
+
+RWStructuredBuffer<BoidData> _BoidsBuffer;
+StructuredBuffer<ObstacleData> _ObstaclesBuffer;
+
+RWStructuredBuffer<int> _GridOffsetsBuffer;
+RWStructuredBuffer<int> _BoidNextBuffer;
+float _AudioPulse;
+int _NumCells;
+
+float3 _MousePosition;
+int _IsMouseActive;
+float _TargetWeight;
+
+int _IsRepulsionActive;
+float _RepulsionRadius;
+float _RepulsionForce;
+
+uint _BoidsCount;
+uint _ObstaclesCount;
+float _DeltaTime;
+float _MaxSpeed;
+
+float _AvoidanceRadius;
+float _AvoidanceForce;
+
+float _PerceptionRadius;
+float _SeparationRadius;
+float _SeparationWeight;
+float _AlignmentWeight;
+float _CohesionWeight;
+
+float _Time;
+float _TurbulenceStrength;
+float _TurbulenceScale;
+Texture2D<float4> _Heightmap;
+float3 _TerrainPosition;
+float3 _TerrainSize;
+float _MinAltitude;
+float _MaxAltitude;
+float _TerrainForce;
+
+int _IsTornadoActive;
+float _TornadoRadius;
+float _TornadoForce;
+
+uint Hash(int3 gridPos)
+{
+    uint h = (gridPos.x * 73856093) ^ (gridPos.y * 19349663) ^ (gridPos.z * 83492791);
+    return h % (uint) _NumCells;
+}
+
+float hash(float3 p)
+{
+    p = frac(p * 0.3183099 + 0.1);
+    p *= 17.0;
+    return frac(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float noise3D(float3 x)
+{
+    float3 i = floor(x);
+    float3 f = frac(x);
+    f = f * f * (3.0 - 2.0 * f);
+    
+    return lerp(lerp(lerp(hash(i + float3(0, 0, 0)), hash(i + float3(1, 0, 0)), f.x),
+                     lerp(hash(i + float3(0, 1, 0)), hash(i + float3(1, 1, 0)), f.x), f.y),
+                lerp(lerp(hash(i + float3(0, 0, 1)), hash(i + float3(1, 0, 1)), f.x),
+                     lerp(hash(i + float3(0, 1, 1)), hash(i + float3(1, 1, 1)), f.x), f.y), f.z);
+}
+
+float3 getTurbulenceVector(float3 pos)
+{
+    float nX = noise3D(pos);
+    float nY = noise3D(pos + float3(13.5, 42.1, 8.4));
+    float nZ = noise3D(pos + float3(45.6, 12.3, 78.9));
+    
+    return float3(nX, nY, nZ) * 2.0 - 1.0;
+}
+
+[numthreads(64, 1, 1)]
+void ClearGrid(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < (uint) _NumCells)
+    {
+        _GridOffsetsBuffer[id.x] = -1;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void PopulateGrid(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _BoidsCount)
+        return;
+
+    BoidData boid = _BoidsBuffer[id.x];
+    
+    int3 gridPos = floor(boid.position / _PerceptionRadius);
+    uint hash = Hash(gridPos);
+    
+    int previousFirst;
+    InterlockedExchange(_GridOffsetsBuffer[hash], id.x, previousFirst);
+    _BoidNextBuffer[id.x] = previousFirst;
+}
+
+float3 AvoidSphere(float3 boidPos, float3 obsPos, float radius)
+{
+    float3 dir = boidPos - obsPos;
+    float dist = length(dir);
+    if (dist < radius + _AvoidanceRadius)
+    {
+        float strength = 1.0 - (dist / (radius + _AvoidanceRadius));
+        return normalize(dir) * strength * _AvoidanceForce;
+    }
+    return float3(0, 0, 0);
+}
+
+float3 AvoidBox(float3 boidPos, float3 obsPos, float3 boxSize)
+{
+    float3 localPos = boidPos - obsPos;
+    float3 d = abs(localPos) - boxSize;
+    float dist = length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0);
+    if (dist < _AvoidanceRadius)
+    {
+        float3 normal = sign(localPos) * step(d.yzx, d.xyz) * step(d.zxy, d.xyz);
+        float strength = 1.0 - (max(dist, 0.0) / _AvoidanceRadius);
+        return normal * strength * _AvoidanceForce;
+    }
+    return float3(0, 0, 0);
+}
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _BoidsCount)
+        return;
+
+    BoidData boid = _BoidsBuffer[id.x];
+    float3 totalForce = float3(0, 0, 0);
+    float3 separation = float3(0, 0, 0);
+    float3 alignment = float3(0, 0, 0);
+    float3 cohesion = float3(0, 0, 0);
+    uint neighborCount = 0;
+    
+    int3 centerGridPos = floor(boid.position / _PerceptionRadius);
+    
+    float perceptionRadiusSq = _PerceptionRadius * _PerceptionRadius;
+    float separationRadiusSq = _SeparationRadius * _SeparationRadius;
+    
+    for (int x = -1; x <= 1; x++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int z = -1; z <= 1; z++)
+            {
+                int3 offsetPos = centerGridPos + int3(x, y, z);
+                uint hash = Hash(offsetPos);
+                
+                int currentBoidIndex = _GridOffsetsBuffer[hash];
+                
+                while (currentBoidIndex != -1)
+                {
+                    if (currentBoidIndex != (int) id.x)
+                    {
+                        BoidData otherBoid = _BoidsBuffer[currentBoidIndex];
+                        float3 offset = boid.position - otherBoid.position;
+                        float sqrDist = dot(offset, offset);
+                        
+                        if (sqrDist < perceptionRadiusSq && sqrDist > 0.0001)
+                        {
+                            if (boid.species == otherBoid.species)
+                            {
+                                alignment += otherBoid.velocity;
+                                cohesion += otherBoid.position;
+                                
+                                if (sqrDist < separationRadiusSq)
+                                {
+                                    separation += (offset / sqrDist);
+                                }
+                                neighborCount++;
+                            }
+                            else
+                            {
+                                separation += (offset / sqrDist) * 5.0;
+                            }
+                        }
+                    }
+                    currentBoidIndex = _BoidNextBuffer[currentBoidIndex];
+                }
+            }
+        }
+    }
+    
+    if (neighborCount > 0)
+    {
+        alignment = (alignment / neighborCount) - boid.velocity;
+        cohesion = (cohesion / neighborCount) - boid.position;
+        
+        float dynamicSeparationWeight = _SeparationWeight + (_AudioPulse * 3.0);
+        
+        totalForce += separation * dynamicSeparationWeight;
+        totalForce += alignment * _AlignmentWeight;
+        totalForce += cohesion * _CohesionWeight;
+    }
+    
+    float3 avoidanceForce = float3(0, 0, 0);
+    for (uint i = 0; i < _ObstaclesCount; i++)
+    {
+        ObstacleData obs = _ObstaclesBuffer[i];
+        if (obs.type == 0)
+            avoidanceForce += AvoidSphere(boid.position, obs.position, obs.size.x);
+        else if (obs.type == 1)
+            avoidanceForce += AvoidBox(boid.position, obs.position, obs.size);
+    }
+    totalForce += avoidanceForce;
+    
+    if (_IsMouseActive == 1)
+    {
+        float3 dirToTarget = _MousePosition - boid.position;
+        float distToTarget = length(dirToTarget);
+    
+        if (distToTarget > 0.1)
+        {
+            float3 seekForce = normalize(dirToTarget) * _MaxSpeed - boid.velocity;
+            totalForce += seekForce * _TargetWeight;
+        }
+    }
+    
+    if (_IsRepulsionActive == 1)
+    {
+        float3 dirFromMouse = boid.position - _MousePosition;
+        float distToMouse = length(dirFromMouse);
+        
+        if (distToMouse < _RepulsionRadius && distToMouse > 0.01)
+        {
+            float strength = 1.0 - (distToMouse / _RepulsionRadius);
+            
+            float3 explosionForce = normalize(dirFromMouse) * strength * _RepulsionForce;
+            
+            totalForce += explosionForce;
+        }
+    }
+    float3 turbulencePos = (boid.position * _TurbulenceScale) + float3(_Time, _Time * 0.5, _Time * 0.2);
+    float3 turbulenceForce = getTurbulenceVector(turbulencePos);
+    
+    float3 lookAheadPos = boid.position + boid.velocity * 0.5;
+    
+    float2 uv;
+    uv.x = (lookAheadPos.x - _TerrainPosition.x) / _TerrainSize.x;
+    uv.y = (lookAheadPos.z - _TerrainPosition.z) / _TerrainSize.z;
+    
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+    {
+        uint width, height;
+        _Heightmap.GetDimensions(width, height);
+        int2 pixelCoord = int2(uv.x * width, uv.y * height);
+        float heightValue01 = _Heightmap[pixelCoord].r;
+        
+        float terrainHeightAtPos = _TerrainPosition.y + (heightValue01 * _TerrainSize.y);
+        
+        float altitude = boid.position.y - terrainHeightAtPos;
+        
+        if (altitude < _MinAltitude)
+        {
+            float dangerStrength = 1.0 - (max(altitude, 0.0) / _MinAltitude);
+            totalForce.y += dangerStrength * _TerrainForce;
+            
+            if (altitude < 0)
+            {
+                boid.position.y = terrainHeightAtPos + 0.1;
+                boid.velocity.y = max(boid.velocity.y, 0.0);
+            }
+        }
+        else if (altitude > _MaxAltitude)
+        {
+            float pullStrength = min((altitude - _MaxAltitude) / _MaxAltitude, 1.0);
+            totalForce.y -= pullStrength * (_TerrainForce * 0.3);
+        }
+    }
+    
+    totalForce += turbulenceForce * _TurbulenceStrength;
+    
+    if (_IsTornadoActive == 1)
+    {
+        float3 vecFromCenter = boid.position - _MousePosition;
+        vecFromCenter.y = 0.0;
+        
+        float distToCenter = length(vecFromCenter);
+
+        if (distToCenter < _TornadoRadius && distToCenter > 0.1)
+        {
+        
+            float3 tangent = normalize(cross(vecFromCenter, float3(0, 1, 0)));
+            
+            float3 inward = -normalize(vecFromCenter);
+            
+            float3 upward = float3(0, 1, 0);
+            
+            float strength = 1.0 - (distToCenter / _TornadoRadius);
+            
+            float3 tornadoForce = (tangent * 2.5 + inward * 1.5 + upward * 0.8) * strength * _TornadoForce;
+            
+            totalForce += tornadoForce;
+        }
+    }
+    
+    boid.velocity += totalForce * _DeltaTime;
+    float dynamicMaxSpeed = _MaxSpeed + (_AudioPulse * 2.0);
+
+    boid.velocity += totalForce * _DeltaTime;
+    float speed = length(boid.velocity);
+    
+    if (speed > dynamicMaxSpeed)
+    {
+        boid.velocity = (boid.velocity / speed) * dynamicMaxSpeed;
+    }
+    
+    boid.position += boid.velocity * _DeltaTime;
+    _BoidsBuffer[id.x] = boid;
+}
